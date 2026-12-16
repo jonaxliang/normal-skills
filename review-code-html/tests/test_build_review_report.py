@@ -176,6 +176,21 @@ class LayoutAndRenderingTests(unittest.TestCase):
         self.assertGreater(layout["positions"]["b"]["x"], layout["positions"]["a"]["x"])
         self.assertGreater(layout["positions"]["c"]["x"], layout["positions"]["b"]["x"])
 
+    def test_skip_column_same_row_edge_arcs_above_intermediate_node(self):
+        nodes = [
+            {"id": "a", "label": "A", "subtitle": "", "status": "modified", "stage": 0, "summary": "", "files": [], "finding_ids": []},
+            {"id": "b", "label": "B", "subtitle": "", "status": "risk", "stage": 1, "summary": "", "files": [], "finding_ids": []},
+            {"id": "c", "label": "C", "subtitle": "", "status": "unchanged", "stage": 2, "summary": "", "files": [], "finding_ids": []},
+        ]
+        edges = [
+            {"from": "a", "to": "b", "label": "step1", "kind": "changed"},
+            {"from": "b", "to": "c", "label": "step2", "kind": "normal"},
+            {"from": "a", "to": "c", "label": "bypass", "kind": "normal"},
+        ]
+        layout = MODULE.compute_flowchart_layout(nodes, edges)
+        bypass_edge = layout["edges"][2]
+        self.assertLess(bypass_edge["ly"], layout["positions"]["b"]["y"])
+
     def test_renders_self_contained_html_without_external_cdn_and_escapes_xss(self):
         payload = sample_payload()
         xss = '</script><img src=x onerror="alert(1)">'

@@ -360,31 +360,58 @@ def validate_payload(payload: Any) -> dict[str, Any]:
     }
 
 
+def _text_units(text: str) -> int:
+    return sum(2 if ord(ch) > 127 else 1 for ch in text)
+
+
 def _wrap_svg_text(text: str, max_units: int = 20, max_lines: int = 2) -> list[str]:
-    """Wrap ASCII/CJK labels conservatively so text fits inside SVG node cards."""
+    """Wrap ASCII/CJK labels at word boundaries when possible so text fits inside SVG cards."""
     cleaned = " ".join(text.split())
     if not cleaned:
         return [""]
+    tokens = re.findall(r"[A-Za-z0-9_./-]+|[^\sA-Za-z0-9_./-]+", cleaned)
     lines: list[str] = []
     current = ""
-    units = 0
-    for ch in cleaned:
-        ch_units = 2 if ord(ch) > 127 else 1
-        if units + ch_units > max_units and current:
+    overflowed = False
+
+    for token in tokens:
+        sep = " " if current and current[-1].isascii() and token[0].isascii() else ""
+        candidate = f"{current}{sep}{token}"
+        if _text_units(candidate) <= max_units:
+            current = candidate
+            continue
+        if current:
             lines.append(current.strip())
-            current = ch
-            units = ch_units
             if len(lines) == max_lines:
+                overflowed = True
                 break
+            current = ""
+        # Token itself fits on a fresh line
+        if _text_units(token) <= max_units:
+            current = token
         else:
-            current += ch
-            units += ch_units
-    if len(lines) < max_lines and current.strip():
+            # Break long single token/CJK run cleanly
+            chunk = ""
+            for ch in token:
+                if _text_units(chunk + ch) > max_units and chunk:
+                    lines.append(chunk)
+                    if len(lines) == max_lines:
+                        overflowed = True
+                        chunk = ""
+                        break
+                    chunk = ch
+                else:
+                    chunk += ch
+            if overflowed:
+                break
+            current = chunk
+
+    if not overflowed and current.strip() and len(lines) < max_lines:
         lines.append(current.strip())
-    elif len(lines) == max_lines and current.strip():
+    elif overflowed and lines:
         last = lines[-1]
         lines[-1] = (last[:-1] + "…") if len(last) > 1 else "…"
-    return lines[:max_lines]
+    return lines[:max_lines] or [""]
 
 
 def compute_flowchart_layout(
@@ -477,13 +504,24 @@ def compute_flowchart_layout(
             path = f"M {x1:.1f} {y1:.1f} C {x1:.1f} {y1 - 44:.1f}, {x2:.1f} {y2 - 44:.1f}, {x2:.1f} {y2:.1f}"
             lx, ly = src["cx"], y1 - 36
         elif dst["col"] > src["col"]:
-            x1 = src["x"] + src["w"]
-            y1 = src["cy"]
-            x2 = dst["x"]
-            y2 = dst["cy"]
-            dx = max(36.0, (x2 - x1) * 0.48)
-            path = f"M {x1:.1f} {y1:.1f} C {x1 + dx:.1f} {y1:.1f}, {x2 - dx:.1f} {y2:.1f}, {x2:.1f} {y2:.1f}"
-            lx, ly = (x1 + x2) / 2, (y1 + y2) / 2 - 8
+            col_span = dst["col"] - src["col"]
+            if col_span > 1 and abs(dst["cy"] - src["cy"]) < node_h * 0.7:
+                # Arc skip-column same-row edges cleanly above intermediate nodes
+                x1 = src["cx"]
+                y1 = src["y"]
+                x2 = dst["cx"]
+                y2 = dst["y"]
+                arch_y = min(y1, y2) - 42
+                path = f"M {x1:.1f} {y1:.1f} C {x1:.1f} {arch_y:.1f}, {x2:.1f} {arch_y:.1f}, {x2:.1f} {y2:.1f}"
+                lx, ly = (x1 + x2) / 2, arch_y + 8
+            else:
+                x1 = src["x"] + src["w"]
+                y1 = src["cy"]
+                x2 = dst["x"]
+                y2 = dst["cy"]
+                dx = max(36.0, (x2 - x1) * 0.48)
+                path = f"M {x1:.1f} {y1:.1f} C {x1 + dx:.1f} {y1:.1f}, {x2 - dx:.1f} {y2:.1f}, {x2:.1f} {y2:.1f}"
+                lx, ly = (x1 + x2) / 2, (y1 + y2) / 2 - 8
         elif dst["col"] == src["col"]:
             going_down = dst["cy"] >= src["cy"]
             x1 = src["cx"]
