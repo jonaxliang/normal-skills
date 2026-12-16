@@ -5,13 +5,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "diagnose_macos_performance.py"
-SPEC = importlib.util.spec_from_file_location("diagnose_macos_performance", SCRIPT)
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "diagnose_macos.py"
+SPEC = importlib.util.spec_from_file_location("diagnose_macos", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 sys.modules[SPEC.name] = MODULE
@@ -773,6 +774,216 @@ class ReportingTests(unittest.TestCase):
         )
         self.assertEqual(exit_code, 2)
         self.assertIn("macOS", error.getvalue())
+
+
+class ExpandedHealthAndScoringTests(unittest.TestCase):
+    def function(self, name):
+        value = getattr(MODULE, name, None)
+        self.assertIsNotNone(value, f"missing function: {name}")
+        return value
+
+    def test_parses_battery_health_without_leaking_serial(self):
+        sample = '''
+      "BatteryData" = {"Serial"="SECRET123456","MaxCapacity"=100}
+      "BatteryInstalled" = Yes
+      "NominalChargeCapacity" = 5000
+      "DesignCapacity" = 6250
+      "DesignCycleCount9C" = 1000
+      "CycleCount" = 420
+      "PermanentFailureStatus" = 0
+'''
+        parsed = self.function("parse_battery_health")(sample)
+        self.assertTrue(parsed["available"])
+        self.assertTrue(parsed["installed"])
+        self.assertEqual(parsed["health_pct"], 80.0)
+        self.assertEqual(parsed["cycle_count"], 420)
+        self.assertFalse(parsed["permanent_failure"])
+        self.assertNotIn("SECRET123456", str(parsed))
+
+        desktop = self.function("parse_battery_health")('  "BatteryInstalled" = No\n')
+        self.assertEqual(desktop, {"available": True, "installed": False})
+
+    def test_parses_power_assertions_filters_system_daemons_and_ranks_user_blockers(self):
+        sample = '''
+Assertion status system-wide:
+   PreventSystemSleep             0
+   PreventUserIdleSystemSleep     1
+Listed by owning process:
+   pid 337(powerd): [0x1] 05:00:00 PreventUserIdleSystemSleep named: "Powerd"
+   pid 398(WindowServer): [0x2] 01:00:00 UserIsActive named: "HID"
+   pid 9001(ChatApp): [0x3] 02:30:00 NoIdleSleepAssertion named: "Electron"
+   pid 9002(SyncTool): [0x4] 00:15:00 PreventUserIdleSystemSleep named: "Sync"
+'''
+        parsed = self.function("parse_power_assertions")(sample)
+        self.assertTrue(parsed["available"])
+        blockers = parsed["user_sleep_blockers"]
+        self.assertEqual([b["process"] for b in blockers], ["ChatApp", "SyncTool"])
+        self.assertEqual(blockers[0]["duration_seconds"], 9000)
+
+    def test_parses_proxy_status_booleans_only_without_host_or_credentials(self):
+        sample = '''
+<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : internal-proxy.corp
+  HTTPPort : 8080
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://user:secret@proxy/pac.js
+  SOCKSEnable : 0
+}
+'''
+        parsed = self.function("parse_proxy_status")(sample)
+        self.assertTrue(parsed["available"])
+        self.assertTrue(parsed["mixed_pac_and_manual"])
+        self.assertNotIn("internal-proxy", str(parsed))
+        self.assertNotIn("secret", str(parsed))
+
+    def test_parses_network_interfaces_and_local_snapshots(self):
+        ifaces = self.function("parse_network_interfaces")("lo0 en0 utun0 utun1 utun2")
+        self.assertEqual(ifaces["interface_count"], 5)
+        self.assertEqual(ifaces["utun_count"], 3)
+
+        snaps = self.function("parse_local_snapshots")(
+            "Snapshots for volume group containing disk /:\n"
+            "com.apple.TimeMachine.2026-12-01-120000.local\n"
+            "com.apple.os.update-ABC123\n"
+        )
+        self.assertEqual(snaps["total_count"], 2)
+        self.assertEqual(snaps["time_machine_count"], 1)
+        self.assertEqual(snaps["os_update_count"], 1)
+
+    def test_scan_storage_hotspots_avoids_double_counting_homebrew_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "Library/Caches/Homebrew").mkdir(parents=True)
+            (home / "Downloads").mkdir(parents=True)
+            (home / ".npm").mkdir(parents=True)
+
+            sizes_kib = {
+                str(home / "Library/Caches"): 10 * 1024 * 1024,          # 10 GiB (includes Homebrew)
+                str(home / "Library/Caches/Homebrew"): 4 * 1024 * 1024,  # 4 GiB subset
+                str(home / ".npm"): 2 * 1024 * 1024,                     # 2 GiB
+                str(home / "Downloads"): 20 * 1024 * 1024,               # 20 GiB user_data
+            }
+
+            def fake_du(args, timeout):
+                del timeout
+                path = args[-1]
+                return MODULE.CommandResult(tuple(args), 0, f"{sizes_kib[path]}\t{path}\n", "", 0.01)
+
+            result = self.function("scan_storage_hotspots")(str(home), fake_du)
+            self.assertTrue(result["available"])
+            # Only Library/Caches (10 GiB) + .npm (2 GiB) = 12 GiB; Homebrew not double-counted, Downloads excluded
+            self.assertEqual(result["estimated_reclaimable_cache_bytes"], 12 * 1024**3)
+            self.assertNotIn(str(home), str(result))
+
+    def test_health_score_and_optimization_plan_reflect_measured_issues_without_penalizing_missing_probes(self):
+        gib = 1024**3
+        healthy_report = {
+            "load": {"one_minute_per_cpu": 0.3},
+            "cpu": {"sample_count": 5, "idle_avg_pct": 85.0, "system_avg_pct": 5.0},
+            "memory": {
+                "physical_bytes": 32 * gib,
+                "compressor_bytes": 1 * gib,
+                "memory_pressure_free_pct": 60,
+                "swapouts_mib_per_second": 0.0,
+            },
+            "disk": {"used_pct": 45.0, "smart_status": "Verified", "sample_count": 5, "avg_tps": 100.0, "avg_kb_per_transfer": 32.0},
+            "processes": {"process_count": 320, "thread_count": 2100, "top_io": []},
+            "thermal": {"available": True, "warning": False},
+            "battery": {"available": False, "assertions": {"available": False}},
+            "network": {"proxy": {"available": False}, "interfaces": {"available": False}},
+        }
+        healthy_score = self.function("compute_health_score")(healthy_report)
+        self.assertEqual(healthy_score["total"], 100)
+        self.assertEqual(healthy_score["grade"], "A")
+        self.assertEqual(healthy_score["dimensions"]["battery_power"]["score"], 10)
+        self.assertEqual(healthy_score["dimensions"]["battery_power"]["status"], "unavailable")
+        self.assertEqual(self.function("build_optimization_plan")(healthy_report, self.function("derive_findings")(healthy_report)), [])
+
+        # Historical swap occupancy with 0 swapout and healthy memory pressure must not emit a false P0
+        swap_watermark_report = dict(healthy_report)
+        swap_watermark_report["memory"] = {
+            **healthy_report["memory"],
+            "swap_total_bytes": 10 * gib,
+            "swap_used_bytes": 9 * gib,
+        }
+        swap_plan = self.function("build_optimization_plan")(
+            swap_watermark_report,
+            self.function("derive_findings")(swap_watermark_report),
+        )
+        self.assertFalse(any(item["category"] == "memory" for item in swap_plan))
+
+        degraded_report = {
+            "load": {"one_minute_per_cpu": 2.4},
+            "cpu": {"sample_count": 5, "idle_avg_pct": 8.0, "system_avg_pct": 45.0},
+            "memory": {
+                "physical_bytes": 16 * gib,
+                "compressor_bytes": 7 * gib,
+                "memory_pressure_free_pct": 8,
+                "swapouts_mib_per_second": 14.0,
+            },
+            "disk": {
+                "used_pct": 92.0,
+                "smart_status": "Verified",
+                "sample_count": 5,
+                "avg_tps": 8000.0,
+                "avg_kb_per_transfer": 6.0,
+                "local_snapshots": {"available": True, "total_count": 12, "time_machine_count": 10, "os_update_count": 2},
+            },
+            "processes": {
+                "process_count": 950,
+                "thread_count": 12000,
+                "top_cpu": [{"pid": 77, "executable": "/Applications/Heavy.app/Heavy", "cpu_pct": 180.0, "rss_bytes": 2 * gib}],
+                "top_memory": [{"pid": 77, "executable": "/Applications/Heavy.app/Heavy", "cpu_pct": 180.0, "rss_bytes": 6 * gib}],
+                "top_io": [{"pid": 88, "executable": "indexer", "read_mib_per_second": 65.0, "write_mib_per_second": 2.0}],
+            },
+            "thermal": {"available": True, "warning": True},
+            "shell": {"shell_name": "zsh", "clean_seconds": 0.03, "median_seconds": 1.4, "p90_seconds": 1.6},
+            "startup_items": {"available": True, "third_party_total": 40, "top_vendors": [{"vendor": "com.example", "count": 5}]},
+            "storage_hotspots": {
+                "available": True,
+                "estimated_reclaimable_cache_bytes": 25 * gib,
+                "hotspots": [{"label": "Xcode DerivedData", "path": "~/Library/Developer/Xcode/DerivedData", "kind": "safe_cache", "size_bytes": 25 * gib}],
+            },
+            "battery": {
+                "available": True,
+                "installed": True,
+                "health_pct": 76.0,
+                "cycle_count": 1050,
+                "permanent_failure": False,
+                "assertions": {
+                    "available": True,
+                    "user_sleep_blockers": [{"pid": 99, "process": "ChatApp", "assertion": "NoIdleSleepAssertion", "duration_seconds": 7200}],
+                },
+            },
+            "network": {
+                "proxy": {"available": True, "mixed_pac_and_manual": True},
+                "interfaces": {"available": True, "interface_count": 20, "utun_count": 14},
+            },
+        }
+        score = self.function("compute_health_score")(degraded_report)
+        self.assertLess(score["total"], 40)
+        self.assertEqual(score["grade"], "D")
+        self.assertEqual(score["dimensions_covered"], 6)
+
+        findings = self.function("derive_findings")(degraded_report)
+        plan = self.function("build_optimization_plan")(degraded_report, findings)
+        priorities = [item["priority"] for item in plan]
+        self.assertEqual(priorities, sorted(priorities))
+        self.assertIn("P0", priorities)
+        self.assertIn("P1", priorities)
+        self.assertIn("P2", priorities)
+
+        rendered_md = self.function("render_markdown")(degraded_report)
+        self.assertIn("## Health Score", rendered_md)
+        self.assertIn("## Battery & Power Assertions", rendered_md)
+        self.assertIn("## Startup & Background Items", rendered_md)
+        self.assertIn("## Storage Hotspots", rendered_md)
+        self.assertIn("## Optimization Plan (Read-Only Advisory)", rendered_md)
+
+        rendered_json = json.loads(self.function("render_json")(degraded_report))
+        self.assertEqual(rendered_json["score"]["grade"], "D")
+        self.assertTrue(rendered_json["optimization_plan"])
 
 
 if __name__ == "__main__":

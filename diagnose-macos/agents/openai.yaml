@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mac 全面体检与优化计划"
+  short_description: "只读诊断 Mac 性能、存储缓存、启动项、电池与网络代理，输出 0-100 评分和分级优化计划"
+  default_prompt: "使用 $diagnose-macos 对这台 Mac 做一次只读全面体检，给出 6 维度健康评分、数值证据和 P0/P1/P2 优化计划。"

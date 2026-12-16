@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect read-only macOS performance evidence."""
+"""Collect read-only macOS health, performance, and optimization evidence."""
 
 from __future__ import annotations
 
@@ -486,6 +486,292 @@ def parse_power(text: str) -> dict[str, int | str | None]:
     }
 
 
+def parse_battery_health(text: str) -> dict[str, object]:
+    """Parse AppleSmartBattery ioreg output without exposing serial numbers."""
+    if not text.strip():
+        return {"available": False}
+    installed_match = re.search(r'^\s*"BatteryInstalled"\s*=\s*(Yes|No)\s*$', text, re.MULTILINE)
+    if installed_match and installed_match.group(1) == "No":
+        return {"available": True, "installed": False}
+
+    def _top_int(key: str) -> int | None:
+        match = re.search(rf'^\s*"{re.escape(key)}"\s*=\s*(\d+)\s*$', text, re.MULTILINE)
+        return int(match.group(1)) if match else None
+
+    cycle_count = _top_int("CycleCount")
+    design_cycles = _top_int("DesignCycleCount9C")
+    design_capacity = _top_int("DesignCapacity")
+    nominal_capacity = _top_int("NominalChargeCapacity")
+    raw_max_capacity = _top_int("AppleRawMaxCapacity")
+    permanent_failure = _top_int("PermanentFailureStatus")
+
+    if (
+        installed_match is None
+        and cycle_count is None
+        and design_capacity is None
+        and nominal_capacity is None
+        and raw_max_capacity is None
+    ):
+        return {"available": False}
+
+    effective_max = nominal_capacity or raw_max_capacity
+    health_pct: float | None = None
+    if design_capacity and effective_max and design_capacity > 0:
+        health_pct = round(min(100.0, effective_max / design_capacity * 100.0), 1)
+
+    return {
+        "available": True,
+        "installed": True,
+        "cycle_count": cycle_count,
+        "design_cycle_count": design_cycles,
+        "design_capacity_mah": design_capacity,
+        "nominal_capacity_mah": effective_max,
+        "health_pct": health_pct,
+        "permanent_failure": bool(permanent_failure) if permanent_failure is not None else False,
+    }
+
+
+_SYSTEM_ASSERTION_PROCS = {
+    "powerd",
+    "windowserver",
+    "kernel_task",
+    "bluetoothd",
+    "coreaudiod",
+    "hidd",
+    "loginwindow",
+    "apsd",
+}
+
+
+def parse_power_assertions(text: str) -> dict[str, object]:
+    """Parse pmset -g assertions for sleep blockers without leaking window/HID details."""
+    if not text.strip():
+        return {"available": False}
+    flags: dict[str, int] = {}
+    for key in (
+        "PreventSystemSleep",
+        "PreventUserIdleSystemSleep",
+        "PreventUserIdleDisplaySleep",
+        "BackgroundTask",
+    ):
+        match = re.search(rf"^\s*{key}\s+(\d+)\s*$", text, re.MULTILINE)
+        if match:
+            flags[key] = int(match.group(1))
+
+    sleep_blockers: list[dict[str, object]] = []
+    assertion_re = re.compile(
+        r"^\s*pid\s+(\d+)\(([^)]+)\):\s+\[[^\]]+\]\s+(\d+):(\d{2}):(\d{2})\s+(\S+)",
+        re.MULTILINE,
+    )
+    sleep_types = {
+        "PreventSystemSleep",
+        "PreventUserIdleSystemSleep",
+        "PreventUserIdleDisplaySleep",
+        "NoIdleSleepAssertion",
+        "NoDisplaySleepAssertion",
+    }
+    for pid_s, proc, hrs_s, mins_s, secs_s, kind in assertion_re.findall(text):
+        if kind not in sleep_types:
+            continue
+        duration_seconds = int(hrs_s) * 3600 + int(mins_s) * 60 + int(secs_s)
+        if proc.strip().lower() in _SYSTEM_ASSERTION_PROCS:
+            continue
+        sleep_blockers.append(
+            {
+                "pid": int(pid_s),
+                "process": proc.strip(),
+                "assertion": kind,
+                "duration_seconds": duration_seconds,
+            }
+        )
+    sleep_blockers.sort(key=lambda item: int(item["duration_seconds"]), reverse=True)
+    if not flags and not sleep_blockers:
+        return {"available": False}
+    return {
+        "available": True,
+        "flags": flags,
+        "user_sleep_blockers": sleep_blockers[:10],
+    }
+
+
+def parse_proxy_status(text: str) -> dict[str, object]:
+    """Parse scutil --proxy booleans only (never retaining hostnames, ports, or credentials)."""
+    if not text.strip():
+        return {"available": False}
+    keys = (
+        ("HTTPEnable", "http_enabled"),
+        ("HTTPSEnable", "https_enabled"),
+        ("SOCKSEnable", "socks_enabled"),
+        ("ProxyAutoConfigEnable", "pac_enabled"),
+    )
+    result: dict[str, object] = {}
+    for raw_key, out_key in keys:
+        match = re.search(rf"^\s*{raw_key}\s*:\s*(\d+)\s*$", text, re.MULTILINE)
+        if match:
+            result[out_key] = match.group(1) == "1"
+    if not result:
+        return {"available": False}
+    manual_enabled = bool(
+        result.get("http_enabled") or result.get("https_enabled") or result.get("socks_enabled")
+    )
+    pac_enabled = bool(result.get("pac_enabled"))
+    return {
+        "available": True,
+        **result,
+        "any_enabled": manual_enabled or pac_enabled,
+        "mixed_pac_and_manual": manual_enabled and pac_enabled,
+    }
+
+
+def parse_network_interfaces(text: str) -> dict[str, object]:
+    tokens = text.split()
+    if not tokens:
+        return {"available": False}
+    utuns = [name for name in tokens if name.startswith("utun")]
+    return {
+        "available": True,
+        "interface_count": len(tokens),
+        "utun_count": len(utuns),
+    }
+
+
+def parse_local_snapshots(text: str) -> dict[str, object]:
+    if not text.strip():
+        return {"available": False}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    snapshots = [line for line in lines if line.startswith("com.apple.")]
+    if not snapshots and not any("snapshot" in line.lower() for line in lines):
+        return {"available": False}
+    tm_count = sum(1 for item in snapshots if item.startswith("com.apple.TimeMachine."))
+    os_update_count = sum(1 for item in snapshots if item.startswith("com.apple.os.update"))
+    return {
+        "available": True,
+        "total_count": len(snapshots),
+        "time_machine_count": tm_count,
+        "os_update_count": os_update_count,
+    }
+
+
+def scan_startup_items(home: str) -> dict[str, object]:
+    """Count LaunchAgents and LaunchDaemons plist files without reading plist contents."""
+    locations = (
+        ("user_launch_agents", Path(home) / "Library" / "LaunchAgents"),
+        ("system_launch_agents", Path("/Library/LaunchAgents")),
+        ("system_launch_daemons", Path("/Library/LaunchDaemons")),
+    )
+    counts: dict[str, int] = {}
+    third_party_labels: list[str] = []
+    limitations: list[str] = []
+    for key, directory in locations:
+        if not directory.exists():
+            counts[key] = 0
+            continue
+        try:
+            plists = [p.stem for p in directory.iterdir() if p.suffix == ".plist"]
+        except OSError:
+            counts[key] = 0
+            limitations.append(f"launch items: {redact_path(str(directory), home)} inaccessible")
+            continue
+        counts[key] = len(plists)
+        for label in plists:
+            if not label.lower().startswith("com.apple."):
+                parts = label.split(".")
+                vendor = ".".join(parts[:2]) if len(parts) >= 2 else label
+                third_party_labels.append(vendor)
+    vendor_counts = Counter(third_party_labels)
+    return {
+        "available": True,
+        **counts,
+        "third_party_total": len(third_party_labels),
+        "top_vendors": [
+            {"vendor": vendor, "count": count} for vendor, count in vendor_counts.most_common(8)
+        ],
+        "limitations": limitations,
+    }
+
+
+_STORAGE_HOTSPOT_TARGETS: tuple[tuple[str, str, str], ...] = (
+    ("Xcode DerivedData", "Library/Developer/Xcode/DerivedData", "safe_cache"),
+    ("Xcode CoreSimulator", "Library/Developer/CoreSimulator", "dev_cache"),
+    ("Homebrew Cache", "Library/Caches/Homebrew", "safe_cache"),
+    ("User Caches", "Library/Caches", "safe_cache"),
+    ("npm Cache", ".npm", "safe_cache"),
+    ("pnpm Store", "Library/pnpm/store", "safe_cache"),
+    ("Generic ~/.cache", ".cache", "safe_cache"),
+    ("Cargo Cache", ".cargo/registry", "safe_cache"),
+    ("Downloads", "Downloads", "user_data"),
+    ("Trash", ".Trash", "user_data"),
+)
+
+
+def parse_du_sk(text: str) -> int | None:
+    for line in text.splitlines():
+        parts = line.split(maxsplit=1)
+        if not parts:
+            continue
+        try:
+            return int(parts[0]) * 1024
+        except ValueError:
+            continue
+    return None
+
+
+def scan_storage_hotspots(
+    home: str,
+    runner: Callable[[list[str], float], CommandResult],
+) -> dict[str, object]:
+    """Measure well-known cache and user directories in parallel with strict per-path timeouts."""
+    home_path = Path(home)
+    targets = [
+        (label, rel, kind, home_path / rel)
+        for label, rel, kind in _STORAGE_HOTSPOT_TARGETS
+        if (home_path / rel).exists()
+    ]
+    entries: list[dict[str, object]] = []
+    limitations: list[str] = []
+
+    def _measure(item: tuple[str, str, str, Path]) -> tuple[dict[str, object] | None, str | None]:
+        label, rel, kind, target = item
+        result = _safe_runner(runner, ["/usr/bin/du", "-sk", str(target)], 4)
+        size_bytes = parse_du_sk(result.stdout)
+        if size_bytes is None:
+            return None, (f"du {label}: {result.error}" if result.error else None)
+        return (
+            {
+                "label": label,
+                "path": f"~/{rel}",
+                "kind": kind,
+                "size_bytes": size_bytes,
+            },
+            None,
+        )
+
+    if targets:
+        with ThreadPoolExecutor(max_workers=min(5, len(targets))) as executor:
+            for entry, limitation in executor.map(_measure, targets):
+                if entry is not None:
+                    entries.append(entry)
+                if limitation is not None:
+                    limitations.append(limitation)
+
+    entries.sort(key=lambda item: int(item["size_bytes"]), reverse=True)
+    # Avoid double-counting Homebrew Cache when User Caches is also present
+    seen_user_caches = any(item["path"] == "~/Library/Caches" for item in entries)
+    reclaimable_bytes = 0
+    for item in entries:
+        if item["kind"] != "safe_cache":
+            continue
+        if seen_user_caches and item["path"] == "~/Library/Caches/Homebrew":
+            continue
+        reclaimable_bytes += int(item["size_bytes"])
+    return {
+        "available": bool(entries),
+        "hotspots": entries[:10],
+        "estimated_reclaimable_cache_bytes": reclaimable_bytes,
+        "limitations": limitations,
+    }
+
+
 def snapshot_process_io(
     processes: list[dict[str, object]],
     *,
@@ -754,10 +1040,13 @@ def collect_report(
     include_shell: bool = False,
     *,
     shell: str = "zsh",
+    include_storage_scan: bool = True,
     runner: Callable[[list[str], float], CommandResult] = run_command,
     platform_name: str | None = None,
     rate_sampler: Callable[[int, list[dict[str, object]], Callable[[list[str], float], CommandResult]], dict[str, object]] = measure_rates,
     shell_runner: Callable[[list[str], float], CommandResult] | None = None,
+    startup_scanner: Callable[[str], dict[str, object]] | None = None,
+    storage_scanner: Callable[[str, Callable[[list[str], float], CommandResult]], dict[str, object]] | None = None,
     home: str | None = None,
 ) -> dict[str, object]:
     system_name = platform_name or platform.system()
@@ -777,6 +1066,11 @@ def collect_report(
         "swap": (["/usr/sbin/sysctl", "vm.swapusage"], 5),
         "thermal": (["/usr/bin/pmset", "-g", "therm"], 5),
         "power": (["/usr/bin/pmset", "-g", "batt"], 5),
+        "assertions": (["/usr/bin/pmset", "-g", "assertions"], 5),
+        "battery_ioreg": (["/usr/sbin/ioreg", "-r", "-c", "AppleSmartBattery"], 5),
+        "proxy": (["/usr/sbin/scutil", "--proxy"], 5),
+        "ifconfig": (["/sbin/ifconfig", "-l"], 5),
+        "snapshots": (["/usr/bin/tmutil", "listlocalsnapshots", "/"], 5),
         "ps": (["/bin/ps", "-Ao", "pid=,ppid=,uid=,%cpu=,rss=,state=,comm="], 10),
     }
     static_results = {
@@ -887,7 +1181,43 @@ def collect_report(
     uptime_value = parse_uptime(static_results["uptime"].stdout)
     thermal_status = parse_thermal(static_results["thermal"].stdout)
     power_status = parse_power(static_results["power"].stdout)
+    battery_health = parse_battery_health(static_results["battery_ioreg"].stdout)
+    power_assertions = parse_power_assertions(static_results["assertions"].stdout)
+    proxy_status = parse_proxy_status(static_results["proxy"].stdout)
+    network_ifaces = parse_network_interfaces(static_results["ifconfig"].stdout)
+    local_snapshots = parse_local_snapshots(static_results["snapshots"].stdout)
     os_version = _parse_sw_vers(static_results["sw_vers"].stdout)
+
+    effective_startup_scanner = startup_scanner
+    if effective_startup_scanner is None and runner is run_command:
+        effective_startup_scanner = scan_startup_items
+    if effective_startup_scanner is not None:
+        startup_items = effective_startup_scanner(home)
+        limitations.extend(str(item) for item in startup_items.get("limitations", []))
+    else:
+        startup_items = {"available": False}
+
+    effective_storage_scanner = storage_scanner
+    if effective_storage_scanner is None and include_storage_scan and runner is run_command:
+        effective_storage_scanner = scan_storage_hotspots
+    if include_storage_scan and effective_storage_scanner is not None:
+        storage_hotspots = effective_storage_scanner(home, runner)
+        limitations.extend(str(item) for item in storage_hotspots.get("limitations", []))
+    else:
+        storage_hotspots = {"available": False}
+
+    if local_snapshots.get("available"):
+        disk["local_snapshots"] = local_snapshots
+
+    network_status: dict[str, object] = {
+        "proxy": proxy_status,
+        "interfaces": network_ifaces,
+    }
+    battery_section: dict[str, object] = {
+        **battery_health,
+        "assertions": power_assertions,
+    }
+
     if not load:
         limitations.append("top/uptime: load averages could not be parsed")
     if int(cpu.get("sample_count") or 0) == 0:
@@ -939,6 +1269,10 @@ def collect_report(
         "processes": process_report,
         "thermal": thermal_status,
         "power": power_status,
+        "battery": battery_section,
+        "startup_items": startup_items,
+        "storage_hotspots": storage_hotspots,
+        "network": network_status,
         "limitations": sorted(set(limitations)),
     }
     if include_shell:
@@ -1124,12 +1458,486 @@ def derive_findings(report: dict[str, object]) -> list[dict[str, str]]:
         elif median >= 0.5:
             findings.append(_finding("warning", "shell", "登录 shell 启动略慢", f"median = {median:.2f}s"))
 
+    startup = report.get("startup_items")
+    if isinstance(startup, dict) and startup.get("available"):
+        third_party = int(startup.get("third_party_total") or 0)
+        if third_party >= 35:
+            findings.append(
+                _finding("warning", "startup", "第三方后台常驻/启动项数量较多", f"third-party launch items = {third_party}")
+            )
+        elif third_party >= 20:
+            findings.append(
+                _finding("info", "startup", "第三方后台启动项略多", f"third-party launch items = {third_party}")
+            )
+
+    hotspots = report.get("storage_hotspots")
+    if isinstance(hotspots, dict) and hotspots.get("available"):
+        reclaimable = int(hotspots.get("estimated_reclaimable_cache_bytes") or 0)
+        if reclaimable >= 20 * 1024**3:
+            findings.append(
+                _finding("warning", "storage_cache", "常见缓存目录占用较大", f"reclaimable caches ≈ {_format_bytes(reclaimable)}")
+            )
+        elif reclaimable >= 10 * 1024**3:
+            findings.append(
+                _finding("info", "storage_cache", "常见缓存目录存在可观可回收空间", f"reclaimable caches ≈ {_format_bytes(reclaimable)}")
+            )
+
+    snapshots = disk.get("local_snapshots")
+    if isinstance(snapshots, dict) and snapshots.get("available"):
+        snap_count = int(snapshots.get("total_count") or 0)
+        if snap_count >= 10:
+            findings.append(
+                _finding("warning", "disk_snapshots", "本地 APFS 快照数量较多", f"local snapshots = {snap_count}")
+            )
+
+    battery = report.get("battery")
+    if isinstance(battery, dict):
+        if battery.get("permanent_failure") is True:
+            findings.append(_finding("critical", "battery", "电池报告永久故障状态", "PermanentFailureStatus = 1"))
+        else:
+            health_pct = battery.get("health_pct")
+            if health_pct is not None and float(health_pct) < 80:
+                findings.append(
+                    _finding("warning", "battery", "电池最大容量已低于 80%", f"health = {float(health_pct):.1f}%")
+                )
+            cycles = battery.get("cycle_count")
+            if cycles is not None and int(cycles) >= 1000:
+                findings.append(
+                    _finding("warning", "battery", "电池循环次数已达到 1000 次以上", f"cycles = {int(cycles)}")
+                )
+        assertions = battery.get("assertions")
+        if isinstance(assertions, dict) and assertions.get("available"):
+            long_blockers = [
+                row
+                for row in list(assertions.get("user_sleep_blockers", []))
+                if int(row.get("duration_seconds") or 0) >= 3600
+            ]
+            if long_blockers:
+                top_blocker = long_blockers[0]
+                hours = int(top_blocker["duration_seconds"]) / 3600
+                findings.append(
+                    _finding(
+                        "warning",
+                        "power_assertions",
+                        f"进程 {top_blocker['process']} 长时间阻止系统休眠",
+                        f"PID {top_blocker['pid']} ({top_blocker['assertion']}) held for {hours:.1f}h",
+                    )
+                )
+
+    network = report.get("network")
+    if isinstance(network, dict):
+        proxy = network.get("proxy")
+        if isinstance(proxy, dict) and proxy.get("mixed_pac_and_manual"):
+            findings.append(
+                _finding("warning", "network_proxy", "系统同时启用了 PAC 与手动代理", "scutil --proxy reported both PAC and manual proxy enabled")
+            )
+        ifaces = network.get("interfaces")
+        if isinstance(ifaces, dict) and int(ifaces.get("utun_count") or 0) >= 12:
+            findings.append(
+                _finding("info", "network_proxy", "虚拟隧道网卡 (utun) 数量偏多", f"utun interfaces = {int(ifaces['utun_count'])}")
+            )
+
     return sorted(findings, key=lambda item: _SEVERITY_ORDER[item["severity"]])
+
+
+def _dimension_status(score: int, max_score: int) -> str:
+    ratio = score / max_score if max_score else 1.0
+    if ratio >= 0.85:
+        return "healthy"
+    if ratio >= 0.65:
+        return "attention"
+    return "degraded"
+
+
+def compute_health_score(report: dict[str, object]) -> dict[str, object]:
+    """Compute a transparent, deterministic 0-100 macOS health score across 6 dimensions."""
+    load = dict(report.get("load", {}))
+    cpu = dict(report.get("cpu", {}))
+    memory = dict(report.get("memory", {}))
+    disk = dict(report.get("disk", {}))
+    processes = dict(report.get("processes", {}))
+    thermal = dict(report.get("thermal", {}))
+    shell = report.get("shell") if isinstance(report.get("shell"), dict) else {}
+    startup = report.get("startup_items") if isinstance(report.get("startup_items"), dict) else {}
+    hotspots = report.get("storage_hotspots") if isinstance(report.get("storage_hotspots"), dict) else {}
+    battery = report.get("battery") if isinstance(report.get("battery"), dict) else {}
+    network = report.get("network") if isinstance(report.get("network"), dict) else {}
+
+    dimensions: dict[str, dict[str, object]] = {}
+
+    def _finish(key: str, label: str, max_score: int, deductions: list[dict[str, object]], available: bool) -> None:
+        total_deduct = sum(int(item["points"]) for item in deductions)
+        value = max(0, max_score - total_deduct)
+        dimensions[key] = {
+            "label": label,
+            "score": value,
+            "max_score": max_score,
+            "status": _dimension_status(value, max_score) if available else "unavailable",
+            "available": available,
+            "deductions": deductions,
+        }
+
+    # 1. CPU & Thermal (25)
+    cpu_deduct: list[dict[str, object]] = []
+    cpu_available = bool(load or int(cpu.get("sample_count") or 0) > 0 or thermal.get("available"))
+    load_per_cpu = float(load.get("one_minute_per_cpu") or 0)
+    if load_per_cpu >= 2:
+        cpu_deduct.append({"points": 10, "reason": f"1m load/CPU = {load_per_cpu:.2f}"})
+    elif load_per_cpu >= 1:
+        cpu_deduct.append({"points": 5, "reason": f"1m load/CPU = {load_per_cpu:.2f}"})
+    if int(cpu.get("sample_count") or 0) > 0:
+        idle = float(cpu.get("idle_avg_pct") or 0)
+        system = float(cpu.get("system_avg_pct") or 0)
+        if idle < 10:
+            cpu_deduct.append({"points": 10, "reason": f"CPU idle = {idle:.1f}%"})
+        elif idle < 25:
+            cpu_deduct.append({"points": 5, "reason": f"CPU idle = {idle:.1f}%"})
+        if system >= 40:
+            cpu_deduct.append({"points": 5, "reason": f"CPU system = {system:.1f}%"})
+    if thermal.get("warning") is True:
+        cpu_deduct.append({"points": 10, "reason": "thermal throttling warning"})
+    _finish("cpu_thermal", "CPU & Thermal", 25, cpu_deduct, cpu_available)
+
+    # 2. Memory & Paging (25)
+    mem_deduct: list[dict[str, object]] = []
+    mem_available = bool(memory.get("physical_bytes") or memory.get("memory_pressure_free_pct") is not None)
+    pressure_free = memory.get("memory_pressure_free_pct")
+    if pressure_free is not None:
+        if float(pressure_free) <= 10:
+            mem_deduct.append({"points": 12, "reason": f"memory pressure free = {pressure_free}%"})
+        elif float(pressure_free) <= 25:
+            mem_deduct.append({"points": 6, "reason": f"memory pressure free = {pressure_free}%"})
+    swapout_rate = float(memory.get("swapouts_mib_per_second") or 0)
+    if swapout_rate >= 10:
+        mem_deduct.append({"points": 10, "reason": f"swapout = {swapout_rate:.1f} MiB/s"})
+    elif swapout_rate >= 1:
+        mem_deduct.append({"points": 5, "reason": f"swapout = {swapout_rate:.1f} MiB/s"})
+    physical = int(memory.get("physical_bytes") or 0)
+    compressor = int(memory.get("compressor_bytes") or 0)
+    if physical and compressor / physical >= 0.35:
+        mem_deduct.append({"points": 5, "reason": f"compressor = {compressor / physical:.1%} of RAM"})
+    _finish("memory", "Memory & Paging", 25, mem_deduct, mem_available)
+
+    # 3. Storage Capacity, Health & I/O (20)
+    disk_deduct: list[dict[str, object]] = []
+    disk_available = bool("used_pct" in disk or int(disk.get("sample_count") or 0) > 0)
+    disk_used = disk.get("used_pct")
+    if disk_used is not None:
+        if float(disk_used) >= 90:
+            disk_deduct.append({"points": 10, "reason": f"disk used = {float(disk_used):.1f}%"})
+        elif float(disk_used) >= 80:
+            disk_deduct.append({"points": 5, "reason": f"disk used = {float(disk_used):.1f}%"})
+    smart = str(disk.get("smart_status") or "").strip().lower()
+    if smart and smart not in {"verified", "not supported"}:
+        disk_deduct.append({"points": 10 if "fail" in smart or "not verified" in smart else 4, "reason": f"SMART = {disk.get('smart_status')}"})
+    tps = float(disk.get("avg_tps") or 0)
+    kb_per_transfer = float(disk.get("avg_kb_per_transfer") or 0)
+    if tps >= 5000 and 0 < kb_per_transfer < 16:
+        disk_deduct.append({"points": 4, "reason": f"small-block I/O = {tps:.0f} tps"})
+    peak_proc_io = max(
+        (
+            max(float(row.get("read_mib_per_second") or 0), float(row.get("write_mib_per_second") or 0))
+            for row in list(processes.get("top_io", []))
+        ),
+        default=0.0,
+    )
+    if peak_proc_io >= 50:
+        disk_deduct.append({"points": 6, "reason": f"top process I/O = {peak_proc_io:.1f} MiB/s"})
+    elif peak_proc_io >= 25:
+        disk_deduct.append({"points": 3, "reason": f"top process I/O = {peak_proc_io:.1f} MiB/s"})
+    reclaimable = int(hotspots.get("estimated_reclaimable_cache_bytes") or 0)
+    if hotspots.get("available"):
+        if reclaimable >= 20 * 1024**3:
+            disk_deduct.append({"points": 3, "reason": f"reclaimable caches ≈ {_format_bytes(reclaimable)}"})
+        elif reclaimable >= 10 * 1024**3:
+            disk_deduct.append({"points": 1, "reason": f"reclaimable caches ≈ {_format_bytes(reclaimable)}"})
+    snapshots = disk.get("local_snapshots") if isinstance(disk.get("local_snapshots"), dict) else {}
+    if snapshots.get("available") and int(snapshots.get("total_count") or 0) >= 10:
+        disk_deduct.append({"points": 2, "reason": f"local snapshots = {int(snapshots['total_count'])}"})
+    _finish("storage", "Storage & Disk I/O", 20, disk_deduct, disk_available)
+
+    # 4. Background Load & Startup (15)
+    bg_deduct: list[dict[str, object]] = []
+    bg_available = bool(processes.get("process_count") or startup.get("available") or shell.get("median_seconds") is not None)
+    if int(processes.get("process_count") or 0) >= 800 or int(processes.get("thread_count") or 0) >= 10000:
+        bg_deduct.append(
+            {
+                "points": 5,
+                "reason": f"processes = {processes.get('process_count')}, threads = {processes.get('thread_count')}",
+            }
+        )
+    if startup.get("available"):
+        third_party = int(startup.get("third_party_total") or 0)
+        if third_party >= 35:
+            bg_deduct.append({"points": 6, "reason": f"third-party launch items = {third_party}"})
+        elif third_party >= 20:
+            bg_deduct.append({"points": 3, "reason": f"third-party launch items = {third_party}"})
+    if shell.get("median_seconds") is not None:
+        median = float(shell["median_seconds"])
+        if median >= 1.0:
+            bg_deduct.append({"points": 6, "reason": f"login shell median = {median:.2f}s"})
+        elif median >= 0.5:
+            bg_deduct.append({"points": 3, "reason": f"login shell median = {median:.2f}s"})
+    _finish("background_startup", "Background & Startup", 15, bg_deduct, bg_available)
+
+    # 5. Battery & Power Assertions (10)
+    bat_deduct: list[dict[str, object]] = []
+    assertions = battery.get("assertions") if isinstance(battery.get("assertions"), dict) else {}
+    bat_available = bool(battery.get("available") or assertions.get("available"))
+    if battery.get("permanent_failure") is True:
+        bat_deduct.append({"points": 10, "reason": "permanent battery failure"})
+    else:
+        health_pct = battery.get("health_pct")
+        if health_pct is not None:
+            if float(health_pct) < 80:
+                bat_deduct.append({"points": 6, "reason": f"battery health = {float(health_pct):.1f}%"})
+            elif float(health_pct) < 85:
+                bat_deduct.append({"points": 3, "reason": f"battery health = {float(health_pct):.1f}%"})
+        cycles = battery.get("cycle_count")
+        if cycles is not None:
+            if int(cycles) >= 1000:
+                bat_deduct.append({"points": 4, "reason": f"cycle count = {int(cycles)}"})
+            elif int(cycles) >= 700:
+                bat_deduct.append({"points": 2, "reason": f"cycle count = {int(cycles)}"})
+    if assertions.get("available"):
+        long_blockers = [
+            row
+            for row in list(assertions.get("user_sleep_blockers", []))
+            if int(row.get("duration_seconds") or 0) >= 3600
+        ]
+        if long_blockers:
+            bat_deduct.append({"points": 3, "reason": f"sleep blocker: {long_blockers[0]['process']}"})
+    _finish("battery_power", "Battery & Power", 10, bat_deduct, bat_available)
+
+    # 6. Network & Proxy Hygiene (5)
+    net_deduct: list[dict[str, object]] = []
+    proxy = network.get("proxy") if isinstance(network.get("proxy"), dict) else {}
+    ifaces = network.get("interfaces") if isinstance(network.get("interfaces"), dict) else {}
+    net_available = bool(proxy.get("available") or ifaces.get("available"))
+    if proxy.get("mixed_pac_and_manual"):
+        net_deduct.append({"points": 3, "reason": "PAC and manual proxy both enabled"})
+    if int(ifaces.get("utun_count") or 0) >= 12:
+        net_deduct.append({"points": 2, "reason": f"utun interfaces = {int(ifaces['utun_count'])}"})
+    _finish("network_proxy", "Network & Proxy", 5, net_deduct, net_available)
+
+    total_score = sum(int(dim["score"]) for dim in dimensions.values())
+    if total_score >= 90:
+        grade, grade_label = "A", "健康"
+    elif total_score >= 75:
+        grade, grade_label = "B", "良好"
+    elif total_score >= 60:
+        grade, grade_label = "C", "亚健康"
+    else:
+        grade, grade_label = "D", "明显瓶颈"
+
+    covered = sum(1 for dim in dimensions.values() if dim["available"])
+    return {
+        "total": total_score,
+        "max_total": 100,
+        "grade": grade,
+        "grade_label": grade_label,
+        "dimensions_covered": covered,
+        "dimensions_total": len(dimensions),
+        "dimensions": dimensions,
+    }
+
+
+_PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2}
+
+
+def build_optimization_plan(
+    report: dict[str, object],
+    findings: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Build a prioritized, evidence-backed, read-only-first optimization plan."""
+    plan: list[dict[str, str]] = []
+    by_category: dict[str, list[dict[str, str]]] = {}
+    for item in findings:
+        by_category.setdefault(item["category"], []).append(item)
+
+    processes = dict(report.get("processes", {}))
+    hotspots = report.get("storage_hotspots") if isinstance(report.get("storage_hotspots"), dict) else {}
+    startup = report.get("startup_items") if isinstance(report.get("startup_items"), dict) else {}
+
+    def _add(
+        priority: str,
+        category: str,
+        title: str,
+        impact: str,
+        risk: str,
+        evidence: str,
+        safe_next_step: str,
+    ) -> None:
+        plan.append(
+            {
+                "priority": priority,
+                "category": category,
+                "title": title,
+                "impact": impact,
+                "risk": risk,
+                "evidence": evidence,
+                "safe_next_step": safe_next_step,
+            }
+        )
+
+    if "process_io" in by_category:
+        top_io_rows = list(processes.get("top_io", []))
+        sample_pid = top_io_rows[0].get("pid") if top_io_rows else None
+        pid_hint = str(sample_pid) if sample_pid is not None else "<pid>"
+        _add(
+            "P0",
+            "process_io",
+            "定位持续高磁盘 I/O 进程的实际读写文件与调用栈",
+            "消除由单一异常进程或反复校验导致的系统卡顿与 SSD 写入放大",
+            "low",
+            by_category["process_io"][0]["evidence"],
+            f"先运行只读命令确认文件和调用栈：lsof -n -P -p {pid_hint} && sample {pid_hint} 3 5 -file /dev/stdout",
+        )
+
+    if "thermal" in by_category or "cpu" in by_category or "load" in by_category:
+        top_cpu = list(processes.get("top_cpu", []))
+        suspect = str(top_cpu[0].get("executable")) if top_cpu else "Top CPU 进程"
+        ev = (
+            by_category.get("thermal")
+            or by_category.get("cpu")
+            or by_category.get("load")
+            or [{}]
+        )[0].get("evidence", "")
+        _add(
+            "P0",
+            "cpu_thermal",
+            f"核查持续高 CPU / 温控降频来源（当前首位：{suspect}）",
+            "恢复 CPU 频率与交互响应速度，降低风扇噪音与机身温度",
+            "low",
+            str(ev),
+            "先用活动监视器或复测 10 秒采样确认是否为持续占用（排除瞬时编译/索引），确认无用后再由用户手动退出对应应用。",
+        )
+
+    active_mem_findings = [
+        item
+        for item in by_category.get("memory", [])
+        if "Swap 占用很高" not in item.get("summary", "")
+    ]
+    if active_mem_findings or "memory_activity" in by_category:
+        ev = (by_category.get("memory_activity") or active_mem_findings or [{}])[0].get("evidence", "")
+        top_mem = list(processes.get("top_memory", []))
+        top_mem_names = ", ".join(os.path.basename(str(r.get("executable", ""))) for r in top_mem[:3])
+        _add(
+            "P0",
+            "memory",
+            f"收紧常驻内存占用（当前居前：{top_mem_names or '见 Top Memory'}）",
+            "降低内存压缩与 Swap 换出，缓解切应用卡顿与掉帧",
+            "low",
+            str(ev),
+            "优先关闭闲置浏览器标签/未使用的 Electron 或虚拟机，再重跑 10 秒采样观察 memory_pressure 与 swapout 是否下降。",
+        )
+
+    if "power_assertions" in by_category:
+        _add(
+            "P0",
+            "power_assertions",
+            "核查长时间阻止系统休眠的用户进程",
+            "防止合盖不休眠导致的待机掉电与背包发热",
+            "low",
+            by_category["power_assertions"][0]["evidence"],
+            "运行 pmset -g assertions 确认该进程是否仍在执行有效任务；若为闲置应用，可手动退出或调整其后台设置。",
+        )
+
+    if "disk_capacity" in by_category or "storage_cache" in by_category:
+        safe_caches = [
+            f"{item['path']} ({_format_bytes(item['size_bytes'])})"
+            for item in list(hotspots.get("hotspots", []))
+            if item.get("kind") == "safe_cache" and int(item.get("size_bytes") or 0) >= 1024**3
+        ]
+        ev = (by_category.get("disk_capacity") or by_category.get("storage_cache") or [{}])[0].get("evidence", "")
+        cache_hint = "；".join(safe_caches[:3]) if safe_caches else "常见开发缓存目录"
+        _add(
+            "P1",
+            "storage",
+            f"按白名单复核并清理可安全重建的缓存（{cache_hint}）",
+            "释放 APFS 可用空间，为虚拟内存 Swap 与系统更新留出至少 15%-20% 余量",
+            "medium",
+            str(ev),
+            "先做只读预览（例如 brew cleanup -n、du -sh ~/Library/Developer/Xcode/DerivedData），经用户确认后再逐项清理。",
+        )
+
+    if "disk_snapshots" in by_category:
+        _add(
+            "P1",
+            "disk_snapshots",
+            "复核本地 APFS / Time Machine 快照堆积情况",
+            "避免过期快照长期占用可清除空间",
+            "medium",
+            by_category["disk_snapshots"][0]["evidence"],
+            "运行 tmutil listlocalsnapshots / 核对快照日期；仅在磁盘空间紧张且取得明确授权后考虑清理旧快照。",
+        )
+
+    if "startup" in by_category or "process_scale" in by_category:
+        vendors = ", ".join(str(v.get("vendor")) for v in list(startup.get("top_vendors", []))[:4])
+        ev = (by_category.get("startup") or by_category.get("process_scale") or [{}])[0].get("evidence", "")
+        _add(
+            "P1",
+            "startup",
+            f"精简不需要的第三方开机启动与后台常驻项（主要前缀：{vendors or '见 LaunchAgents'}）",
+            "降低常驻进程/线程基数、开机耗时与后台唤醒频率",
+            "medium",
+            str(ev),
+            "先在「系统设置 → 通用 → 登录项与扩展」中检查并关闭非必需后台项，再列出 ~/Library/LaunchAgents 核对残留 plist。",
+        )
+
+    if "shell" in by_category:
+        _add(
+            "P1",
+            "shell",
+            "排查登录 Shell 启动慢的初始化插件或版本管理器",
+            "将 Terminal/iTerm/Ghostty 首次打开耗时压到 0.3s 以内",
+            "low",
+            by_category["shell"][0]["evidence"],
+            "只读检查 ~/.zshrc 与 ~/.zprofile 中的同步初始化器（如 nvm、conda、pyenv、compinit），改为懒加载或缓存补全脚本。",
+        )
+
+    if "network_proxy" in by_category:
+        _add(
+            "P1",
+            "network_proxy",
+            "梳理系统网络代理配置，避免 PAC 与手动代理叠加冲突",
+            "减少部分域名访问异常、超时或重复分流开销",
+            "low",
+            by_category["network_proxy"][0]["evidence"],
+            "运行 scutil --proxy 核对当前代理开关，在「系统设置 → 网络 → 代理」中只保留一种主分流方式。",
+        )
+
+    if "disk_health" in by_category:
+        _add(
+            "P0",
+            "disk_health",
+            "立即备份关键数据并复核 SSD SMART 健康状态",
+            "降低潜在存储介质故障导致的数据丢失风险",
+            "low",
+            by_category["disk_health"][0]["evidence"],
+            "优先完成重要资料异地备份，并用磁盘工具「急救」或 Apple 诊断做进一步硬件检查。",
+        )
+
+    if "battery" in by_category:
+        _add(
+            "P2",
+            "battery",
+            "关注电池老化状态，开启优化电池充电并评估维保时机",
+            "避免电池峰值供电能力下降引发的意外降频或续航骤降",
+            "low",
+            by_category["battery"][0]["evidence"],
+            "在「系统设置 → 电池 → 电池健康」确认官方建议，并保持「优化电池充电」处于开启状态。",
+        )
+
+    return sorted(plan, key=lambda item: _PRIORITY_ORDER.get(item["priority"], 9))
 
 
 def _with_findings(report: dict[str, object]) -> dict[str, object]:
     payload = dict(report)
-    payload["findings"] = derive_findings(report)
+    findings = derive_findings(report)
+    payload["findings"] = findings
+    payload["score"] = compute_health_score(report)
+    payload["optimization_plan"] = build_optimization_plan(report, findings)
     return payload
 
 
@@ -1167,8 +1975,9 @@ def render_markdown(report: dict[str, object]) -> str:
     thermal = dict(payload.get("thermal", {}))
     power = dict(payload.get("power", {}))
     attribution = dict(processes.get("io_attribution", {}))
+    score = dict(payload.get("score", {}))
     lines = [
-        "# macOS Performance Snapshot",
+        "# macOS Health & Performance Snapshot",
         "",
         f"- Time: {metadata.get('timestamp', 'n/a')}",
         f"- macOS: {metadata.get('product_version', 'n/a')} (build {metadata.get('build_version', 'n/a')})",
@@ -1177,9 +1986,27 @@ def render_markdown(report: dict[str, object]) -> str:
         f"- Uptime: {metadata.get('uptime', 'n/a')}",
         f"- Sampler overhead: {metadata.get('sampler_overhead', 'Probes can add transient CPU and I/O load during collection.')}",
         "",
-        "## Findings",
+        "## Health Score",
         "",
+        f"- Overall: **{score.get('total', 'n/a')} / {score.get('max_total', 100)}** "
+        f"(Grade {score.get('grade', 'n/a')} — {score.get('grade_label', 'n/a')}; "
+        f"{score.get('dimensions_covered', 0)}/{score.get('dimensions_total', 6)} dimensions measured)",
+        "",
+        "| Dimension | Score | Status | Deductions |",
+        "|---|---:|---|---|",
     ]
+    for dim in dict(score.get("dimensions", {})).values():
+        deductions = list(dim.get("deductions", []))
+        deduct_text = (
+            "; ".join(f"-{d['points']} ({d['reason']})" for d in deductions)
+            if deductions
+            else ("none" if dim.get("available") else "probe unavailable (no penalty)")
+        )
+        lines.append(
+            f"| {dim.get('label')} | {dim.get('score')}/{dim.get('max_score')} | {dim.get('status')} | {deduct_text} |"
+        )
+
+    lines.extend(["", "## Findings", ""])
     findings = list(payload.get("findings", []))
     if findings:
         for item in findings:
@@ -1246,6 +2073,93 @@ def render_markdown(report: dict[str, object]) -> str:
             ]
         )
 
+    battery = payload.get("battery")
+    if isinstance(battery, dict) and (battery.get("available") or (isinstance(battery.get("assertions"), dict) and battery["assertions"].get("available"))):
+        lines.extend(["", "## Battery & Power Assertions", ""])
+        if battery.get("installed") is False:
+            lines.append("- Battery: not installed (desktop Mac)")
+        elif battery.get("available"):
+            lines.append(
+                f"- Battery health: {_format_number(battery.get('health_pct'))}%; "
+                f"cycles: {battery.get('cycle_count', 'n/a')} / {battery.get('design_cycle_count', 'n/a')}; "
+                f"permanent failure: {battery.get('permanent_failure', False)}"
+            )
+        assertions = battery.get("assertions") if isinstance(battery.get("assertions"), dict) else {}
+        blockers = list(assertions.get("user_sleep_blockers", []))
+        if blockers:
+            for item in blockers[:5]:
+                hrs = int(item.get("duration_seconds") or 0) / 3600
+                lines.append(
+                    f"- Sleep blocker: PID {item.get('pid')} {item.get('process')} ({item.get('assertion')}, {hrs:.1f}h)"
+                )
+        elif assertions.get("available"):
+            lines.append("- User sleep blockers: none detected.")
+
+    startup = payload.get("startup_items")
+    if isinstance(startup, dict) and startup.get("available"):
+        lines.extend(
+            [
+                "",
+                "## Startup & Background Items",
+                "",
+                f"- LaunchAgents (user/system) & LaunchDaemons: "
+                f"{startup.get('user_launch_agents', 0)} / {startup.get('system_launch_agents', 0)} / {startup.get('system_launch_daemons', 0)} "
+                f"(third-party total: {startup.get('third_party_total', 0)})",
+            ]
+        )
+        top_vendors = list(startup.get("top_vendors", []))
+        if top_vendors:
+            summary = ", ".join(f"{v['vendor']} ({v['count']})" for v in top_vendors[:6])
+            lines.append(f"- Top third-party prefixes: {summary}")
+
+    hotspots = payload.get("storage_hotspots")
+    if isinstance(hotspots, dict) and hotspots.get("available"):
+        lines.extend(
+            [
+                "",
+                "## Storage Hotspots",
+                "",
+                f"- Estimated reclaimable safe caches: {_format_bytes(hotspots.get('estimated_reclaimable_cache_bytes'))}",
+                "",
+                "| Path | Category | Size |",
+                "|---|---|---:|",
+            ]
+        )
+        for item in list(hotspots.get("hotspots", []))[:8]:
+            lines.append(
+                f"| `{item.get('path')}` | {item.get('kind')} | {_format_bytes(item.get('size_bytes'))} |"
+            )
+
+    network = payload.get("network")
+    if isinstance(network, dict):
+        proxy = network.get("proxy") if isinstance(network.get("proxy"), dict) else {}
+        ifaces = network.get("interfaces") if isinstance(network.get("interfaces"), dict) else {}
+        if proxy.get("available") or ifaces.get("available"):
+            lines.extend(["", "## Network & Proxy", ""])
+            if proxy.get("available"):
+                lines.append(
+                    f"- Proxy enabled (HTTP/HTTPS/SOCKS/PAC): "
+                    f"{proxy.get('http_enabled', False)} / {proxy.get('https_enabled', False)} / "
+                    f"{proxy.get('socks_enabled', False)} / {proxy.get('pac_enabled', False)}"
+                )
+            if ifaces.get("available"):
+                lines.append(
+                    f"- Network interfaces: {ifaces.get('interface_count', 'n/a')} total, {ifaces.get('utun_count', 0)} utun"
+                )
+
+    opt_plan = list(payload.get("optimization_plan", []))
+    lines.extend(["", "## Optimization Plan (Read-Only Advisory)", ""])
+    if opt_plan:
+        for item in opt_plan:
+            lines.append(
+                f"- **[{item['priority']}][risk:{item['risk']}] {item['title']}**\n"
+                f"  - Evidence: {item['evidence']}\n"
+                f"  - Expected impact: {item['impact']}\n"
+                f"  - Safe next step: {item['safe_next_step']}"
+            )
+    else:
+        lines.append("- No optimization actions triggered from measured signals in this window.")
+
     lines.extend(["", "## Limitations", ""])
     limitations = list(payload.get("limitations", []))
     if limitations:
@@ -1266,7 +2180,7 @@ def parse_duration(value: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Collect read-only macOS performance evidence")
+    parser = argparse.ArgumentParser(description="Collect read-only macOS health and performance diagnostics")
     parser.add_argument("--duration", type=parse_duration, default=10, help="sampling seconds, from 3 to 30")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="output format")
     parser.add_argument(
@@ -1279,6 +2193,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("zsh", "bash", "fish"),
         default="zsh",
         help="shell to probe when --include-shell is set (default: zsh)",
+    )
+    parser.add_argument(
+        "--no-storage-scan",
+        action="store_true",
+        help="skip bounded size checks on well-known cache and user storage directories",
     )
     return parser
 
@@ -1303,6 +2222,7 @@ def main(
             duration=args.duration,
             include_shell=args.include_shell,
             shell=args.shell,
+            include_storage_scan=not args.no_storage_scan,
             platform_name=system_name,
         )
         rendered = render_json(report) if args.format == "json" else render_markdown(report)

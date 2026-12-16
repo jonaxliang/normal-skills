@@ -30,7 +30,7 @@
 | Skill | 一句话用途 | 亮点 | 环境要求 |
 | --- | --- | --- | --- |
 | [`review-code-html`](review-code-html/SKILL.md) | 两阶段对抗式只读 Code Review，生成单文件交互式 HTML 报告 | Generator + Critic 去误报；内置可缩放、可点击高亮上下游依赖的 SVG 变更流程图与 Risk Focus 横幅，零外部 CDN 离线打开 | Python 3.10+、Git |
-| [`diagnose-macos-performance`](diagnose-macos-performance/SKILL.md) | 只读诊断 Mac 卡顿、发热、磁盘 I/O 与 Terminal/Shell 启动慢 | 多样本速率采样，严格区分测量事实与推断，支持 `zsh`/`bash`/`fish` 启动对比，默认禁止 `sudo` 与破坏性操作 | 仅 macOS、Python 3.10+ |
+| [`diagnose-macos`](diagnose-macos/SKILL.md) | 只读全面体检 Mac 性能、存储缓存、启动项、电池健康与代理状态，输出 0–100 评分和分级优化计划 | 6 维度透明打分（CPU/内存/磁盘/启动项/电池/网络）+ 证据绑定的 P0/P1/P2 优化计划，支持 `zsh`/`bash`/`fish` 启动对比，默认禁止 `sudo` 与破坏性操作 | 仅 macOS、Python 3.10+ |
 
 ### ✍️ 写作与表达优化
 
