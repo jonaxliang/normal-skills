@@ -535,11 +535,32 @@ class CollectionTests(unittest.TestCase):
             return self.result(args, elapsed=next(elapsed))
 
         shell = self.function("measure_shell_startup")(runner=runner)
+        self.assertEqual(shell["shell_name"], "zsh")
         self.assertEqual(shell["clean_seconds"], 0.01)
         self.assertEqual(shell["trial_count"], 5)
         self.assertEqual(shell["median_seconds"], 0.3)
         self.assertEqual(shell["p90_seconds"], 0.4)
         self.assertEqual(timeouts, [5] * 6)
+
+    def test_shell_timing_supports_bash_and_fish(self):
+        commands = []
+
+        def runner(args, timeout):
+            del timeout
+            commands.append(args)
+            return self.result(args, elapsed=0.05)
+
+        bash_report = self.function("measure_shell_startup")(shell="bash", runner=runner)
+        self.assertEqual(bash_report["shell_name"], "bash")
+        self.assertEqual(commands[0], ["/bin/bash", "--noprofile", "--norc", "-ic", "exit"])
+        self.assertEqual(commands[1], ["/bin/bash", "-lic", "exit"])
+
+        commands.clear()
+        with mock.patch.object(MODULE.shutil, "which", return_value="/opt/homebrew/bin/fish"):
+            fish_report = self.function("measure_shell_startup")(shell="fish", runner=runner)
+        self.assertEqual(fish_report["shell_name"], "fish")
+        self.assertEqual(commands[0], ["/opt/homebrew/bin/fish", "--no-config", "-l", "-c", "exit"])
+        self.assertEqual(commands[1], ["/opt/homebrew/bin/fish", "-l", "-c", "exit"])
 
     def test_injected_runner_is_also_used_for_shell_collection(self):
         with mock.patch(

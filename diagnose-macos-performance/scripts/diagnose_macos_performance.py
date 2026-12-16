@@ -10,6 +10,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import statistics
 import struct
 import subprocess
@@ -693,12 +694,25 @@ def measure_rates(
     }
 
 
+def _shell_probe_commands(shell: str) -> tuple[list[str], list[str]]:
+    if shell == "zsh":
+        return ["/bin/zsh", "-dflic", "exit"], ["/bin/zsh", "-lic", "exit"]
+    if shell == "bash":
+        return ["/bin/bash", "--noprofile", "--norc", "-ic", "exit"], ["/bin/bash", "-lic", "exit"]
+    if shell == "fish":
+        fish_path = shutil.which("fish") or "fish"
+        return [fish_path, "--no-config", "-l", "-c", "exit"], [fish_path, "-l", "-c", "exit"]
+    raise ValueError(f"unsupported shell: {shell}")
+
+
 def measure_shell_startup(
     *,
+    shell: str = "zsh",
     runner: Callable[[list[str], float], CommandResult] = run_suppressed_command,
 ) -> dict[str, object]:
-    clean = _safe_runner(runner, ["/bin/zsh", "-dflic", "exit"], 5)
-    trials = [_safe_runner(runner, ["/bin/zsh", "-lic", "exit"], 5) for _ in range(5)]
+    clean_args, login_args = _shell_probe_commands(shell)
+    clean = _safe_runner(runner, clean_args, 5)
+    trials = [_safe_runner(runner, login_args, 5) for _ in range(5)]
     successful = [trial.elapsed_seconds for trial in trials if trial.returncode == 0]
     limitations = [
         limitation
@@ -706,6 +720,7 @@ def measure_shell_startup(
         if (limitation := _limitation_for(result)) is not None
     ]
     result: dict[str, object] = {
+        "shell_name": shell,
         "clean_seconds": clean.elapsed_seconds if clean.returncode == 0 else None,
         "trial_count": len(successful),
         "limitations": sorted(set(limitations)),
@@ -738,6 +753,7 @@ def collect_report(
     duration: int = 10,
     include_shell: bool = False,
     *,
+    shell: str = "zsh",
     runner: Callable[[list[str], float], CommandResult] = run_command,
     platform_name: str | None = None,
     rate_sampler: Callable[[int, list[dict[str, object]], Callable[[list[str], float], CommandResult]], dict[str, object]] = measure_rates,
@@ -929,10 +945,10 @@ def collect_report(
         effective_shell_runner = shell_runner
         if effective_shell_runner is None:
             effective_shell_runner = run_suppressed_command if runner is run_command else runner
-        shell = measure_shell_startup(runner=effective_shell_runner)
-        report["shell"] = shell
+        shell_report = measure_shell_startup(shell=shell, runner=effective_shell_runner)
+        report["shell"] = shell_report
         report["limitations"] = sorted(
-            set([*report["limitations"], *shell.get("limitations", [])])
+            set([*report["limitations"], *shell_report.get("limitations", [])])
         )
     return report
 
@@ -1219,13 +1235,14 @@ def render_markdown(report: dict[str, object]) -> str:
 
     shell = payload.get("shell")
     if isinstance(shell, dict):
+        shell_name = str(shell.get("shell_name") or "zsh")
         lines.extend(
             [
                 "",
                 "## Shell startup",
                 "",
-                f"- Clean zsh: {shell.get('clean_seconds', 'n/a')}s",
-                f"- Login zsh median/P90: {shell.get('median_seconds', 'n/a')}s / {shell.get('p90_seconds', 'n/a')}s",
+                f"- Clean {shell_name}: {shell.get('clean_seconds', 'n/a')}s",
+                f"- Login {shell_name} median/P90: {shell.get('median_seconds', 'n/a')}s / {shell.get('p90_seconds', 'n/a')}s",
             ]
         )
 
@@ -1255,7 +1272,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-shell",
         action="store_true",
-        help="time one clean and five real login zsh startups; real startup files may have side effects",
+        help="time one clean and five real login shell startups; real startup files may have side effects",
+    )
+    parser.add_argument(
+        "--shell",
+        choices=("zsh", "bash", "fish"),
+        default="zsh",
+        help="shell to probe when --include-shell is set (default: zsh)",
     )
     return parser
 
@@ -1279,6 +1302,7 @@ def main(
         report = collector(
             duration=args.duration,
             include_shell=args.include_shell,
+            shell=args.shell,
             platform_name=system_name,
         )
         rendered = render_json(report) if args.format == "json" else render_markdown(report)

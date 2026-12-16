@@ -38,13 +38,23 @@ python3 scripts/run_tests.py
 └── evals/evals.json
 ```
 
-有确定性逻辑时，再增加 `scripts/` 与 `tests/`。请同时满足：
+有确定性逻辑时，再增加 `scripts/` 与 `tests/`；需要较长领域参考时放到 `references/`。请同时满足以下统一规范（其中大部分由 `scripts/validate_repository.py` 自动校验）：
 
-1. 技能目录名、`SKILL.md` 的 `name` 和 `evals.json` 的 `skill_name` 完全一致。
-2. `agents/openai.yaml` 的默认提示词显式包含 `$<skill-name>`。
-3. 每个评测项都有唯一 `id`、输入提示、预期输出和 `files` 列表。
-4. 脚本优先使用标准库；网络请求必须校验协议、主机、重定向、响应大小和输出路径。
-5. 在根目录 `README.md` 的技能列表中补充用途和运行条件。
+### 命名与文档规范
+
+1. **目录与名称**：使用小写 kebab-case 动词短语（`<verb>-<object>[-<qualifier>]`，例如 `review-code-html`），并确保目录名、`SKILL.md` 的 `name` 和 `evals.json` 的 `skill_name` 完全一致。
+2. **触发描述与语言**：`SKILL.md` 正文使用中文或英文均可，应保持精炼（`< 500` 行），详细规则放入 `references/`；frontmatter 的 `description` 须清晰说明触发场景（包含 `Use when`、`Use whenever` 或 `Use for`）并覆盖中英文触发词。
+3. **跨 Agent 元数据**：`agents/openai.yaml` 的 `default_prompt` 显式包含 `$<skill-name>`，方便 Codex 等客户端展示与调用。
+4. **链接完整性**：`SKILL.md` 中引用的 `references/*.md` 和 `<skill-dir>/scripts/*.py` 必须真实存在。
+5. **根目录登记**：在根目录 `README.md` 的技能列表中补充用途与额外依赖。
+
+### 脚本与测试规范
+
+1. **脚本与测试 1:1 映射**：每个 `scripts/<module>.py`（不含 `_` 开头的私有辅助文件）必须对应一个 `tests/test_<module>.py`，且每个 Skill 的测试保持自包含（不依赖跨 Skill 共享测试模块）。
+2. **最低测试基线**：带脚本的技能应覆盖三类单测——核心解析/业务逻辑、安全边界（白名单/脱敏/XSS/原子写入）和 CLI 契约（`--help`、非法或空输入退出码）。
+3. **CLI 退出码约定**：`0` 成功、`1` 运行失败或批量部分失败、`2` 参数错误、缺少输入或运行平台不满足。新脚本日志前缀推荐使用 `[OK]`、`[SKIP]`、`[ERROR]`。
+4. **评测基线**：`evals/evals.json` 至少包含 3 条评测，每条具备唯一 `id`、`prompt`、`expected_output` 和 `files` 列表，且至少包含 1 条安全/只读边界拒绝场景。
+5. **安全与零强依赖**：脚本优先使用 Python 3.10+ 标准库；网络请求必须校验协议、主机、重定向、响应大小和输出路径。
 
 ## Pull Request
 

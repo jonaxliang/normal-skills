@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -164,6 +165,109 @@ class DownloaderTests(unittest.TestCase):
                 self.assertEqual(MODULE.download_job(job), 1)
             download.assert_called_once()
             self.assertEqual(destination.read_bytes(), b"replacement")
+
+    def test_extracts_urls_from_share_text_and_upgrades_http_xhslink(self):
+        share_text = (
+            "周末好去处 http://xhslink.com/a/abc123456，复制打开小红书！"
+            " https://www.xiaohongshu.com/explore/6a51b78f000000001700ac49。"
+        )
+        self.assertEqual(
+            MODULE.extract_urls([share_text]),
+            [
+                "https://xhslink.com/a/abc123456",
+                "https://www.xiaohongshu.com/explore/6a51b78f000000001700ac49",
+            ],
+        )
+
+    def test_resolves_xhslink_short_url_in_plan_jobs(self):
+        resolved_url = (
+            "https://www.xiaohongshu.com/discovery/item/6a51b78f000000001700ac49?xsec_token=tok"
+        )
+
+        class FakeShortResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def geturl(self):
+                return resolved_url
+
+        with mock.patch.object(MODULE, "open_url", return_value=FakeShortResponse()) as open_url:
+            jobs, errors = MODULE.plan_jobs(
+                ["http://xhslink.com/a/abc123456"],
+                Path("xhs-images"),
+                timeout=15,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].post_id, "6a51b78f000000001700ac49")
+        self.assertEqual(jobs[0].url, resolved_url)
+        open_url.assert_called_once_with(
+            "https://xhslink.com/a/abc123456",
+            allowed_hosts=MODULE.ALLOWED_REDIRECT_HOSTS,
+            timeout=15,
+        )
+
+    def test_extracts_images_from_initial_state_when_json_ld_missing(self):
+        html = (
+            "<html><script>window.__INITIAL_STATE__="
+            '{"note":{"noteDetailMap":{"6a51b78f000000001700ac49":{"note":{'
+            '"title":undefined,'
+            '"imageList":['
+            '{"urlDefault":"http://sns-webpic-qc.xhscdn.com/first.webp","urlPre":"http://sns-webpic-qc.xhscdn.com/thumb.webp"},'
+            '{"infoList":[{"url":"https://sns-webpic-qc.xhscdn.com/second.webp"}]}'
+            "]}}}},\"extra\":\"undefined\"};</script></html>"
+        )
+        self.assertEqual(
+            MODULE.extract_image_urls(html),
+            [
+                "https://sns-webpic-qc.xhscdn.com/first.webp",
+                "https://sns-webpic-qc.xhscdn.com/second.webp",
+            ],
+        )
+
+    def test_rejects_unapproved_asset_url_in_initial_state(self):
+        html = (
+            '<script>window.__INITIAL_STATE__={"note":{"imageList":'
+            '[{"urlDefault":"https://evil.example.com/a.webp"}]}};</script>'
+        )
+        with self.assertRaisesRegex(ValueError, "不受支持"):
+            MODULE.extract_image_urls(html)
+
+    def test_main_reads_share_text_from_stdin(self):
+        share_text = "看这篇 https://www.xiaohongshu.com/explore/6a51b78f000000001700ac49，超实用！"
+        with mock.patch.object(MODULE.sys, "stdin", io.StringIO(share_text)), mock.patch.object(
+            MODULE, "download_job", return_value=2
+        ) as download_job:
+            exit_code = MODULE.main(["--stdin", "-o", "out-dir"])
+        self.assertEqual(exit_code, 0)
+        download_job.assert_called_once()
+        job = download_job.call_args.args[0]
+        self.assertEqual(job.post_id, "6a51b78f000000001700ac49")
+        self.assertEqual(job.output_dir, Path("out-dir") / "6a51b78f000000001700ac49")
+
+    def test_cli_help_and_missing_input_exit_codes(self):
+        help_res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(help_res.returncode, 0, msg=help_res.stderr)
+        self.assertIn("--stdin", help_res.stdout)
+
+        empty_res = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(empty_res.returncode, 2)
+        self.assertIn("小红书", empty_res.stderr)
 
 
 if __name__ == "__main__":

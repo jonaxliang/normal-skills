@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
@@ -23,11 +24,17 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 POST_ID_RE = re.compile(r"/(?:discovery/item|explore)/([0-9a-fA-F]{24})(?:[/?#]|$)")
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0 Safari/537.36"
 PAGE_HOSTS = ("xiaohongshu.com",)
+SHORT_LINK_HOSTS = ("xhslink.com",)
+ALLOWED_REDIRECT_HOSTS = SHORT_LINK_HOSTS + PAGE_HOSTS
 ASSET_HOSTS = ("xhscdn.com",)
 MAX_HTML_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_IMAGE_BYTES = 64 * 1024 * 1024
 READ_CHUNK_BYTES = 1024 * 1024
-URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"']+")
+URL_IN_TEXT_RE = re.compile(
+    r"https?://[^\s<>\"'，。！？；：、（）【】《》“”‘’\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+"
+)
+INITIAL_STATE_RE = re.compile(r"window\.__INITIAL_STATE__\s*=\s*")
+JS_UNDEFINED_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\bundefined\b')
 
 
 class DownloadError(RuntimeError):
@@ -218,6 +225,59 @@ def copy_limited_response(response, output, *, max_bytes: int, label: str) -> in
     return total
 
 
+def normalize_input_url(url: str) -> str:
+    cleaned = url.strip().rstrip("，。！？；：,.!?:;)]}>")
+    try:
+        parsed = urlparse(cleaned)
+        hostname = parsed.hostname
+    except ValueError:
+        return cleaned
+    if parsed.scheme == "http" and hostname and host_is_allowed(hostname, SHORT_LINK_HOSTS):
+        return urlunparse(parsed._replace(scheme="https"))
+    return cleaned
+
+
+def extract_urls(values: Iterable[str]) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        for match in URL_IN_TEXT_RE.findall(value):
+            candidate = normalize_input_url(match)
+            if candidate and candidate not in seen:
+                urls.append(candidate)
+                seen.add(candidate)
+    return urls
+
+
+def is_short_link_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    return bool(
+        parsed.scheme == "https"
+        and hostname
+        and host_is_allowed(hostname, SHORT_LINK_HOSTS)
+    )
+
+
+def resolve_post_url(url: str, *, timeout: int = 30) -> str:
+    normalized = normalize_input_url(url)
+    if not is_short_link_url(normalized):
+        extract_post_id(normalized)
+        return normalized
+    validate_https_url(normalized, SHORT_LINK_HOSTS)
+    with open_url(
+        normalized,
+        allowed_hosts=ALLOWED_REDIRECT_HOSTS,
+        timeout=timeout,
+    ) as response:
+        resolved = response.geturl()
+    extract_post_id(resolved)
+    return resolved
+
+
 def extract_post_id(url: str) -> str:
     try:
         validate_https_url(url, PAGE_HOSTS)
@@ -241,16 +301,97 @@ def build_jobs(urls: list[str], output_root: Path) -> list[Job]:
     return jobs
 
 
-def plan_jobs(urls: list[str], output_root: Path) -> tuple[list[Job], list[str]]:
+def plan_jobs(
+    urls: list[str],
+    output_root: Path,
+    *,
+    timeout: int = 30,
+) -> tuple[list[Job], list[str]]:
     valid_urls: list[str] = []
     errors: list[str] = []
     for url in urls:
         try:
-            extract_post_id(url)
-            valid_urls.append(url)
-        except ValueError as exc:
+            resolved = resolve_post_url(url, timeout=timeout)
+            valid_urls.append(resolved)
+        except (ValueError, DownloadError) as exc:
             errors.append(str(exc))
     return build_jobs(valid_urls, output_root), errors
+
+
+def _slice_js_object(text: str, start: int) -> str | None:
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    in_string: str | None = None
+    escaped = False
+    for index in range(start, len(text)):
+        character = text[index]
+        if in_string is not None:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == in_string:
+                in_string = None
+            continue
+        if character in ('"', "'"):
+            in_string = character
+        elif character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return None
+
+
+def _collect_image_list_urls(value: Any, output: list[str]) -> None:
+    if isinstance(value, dict):
+        image_list = value.get("imageList")
+        if isinstance(image_list, list):
+            for entry in image_list:
+                if not isinstance(entry, dict):
+                    continue
+                chosen: str | None = None
+                for key in ("urlDefault", "urlPre", "url"):
+                    candidate = entry.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        chosen = candidate
+                        break
+                if chosen is None:
+                    info_list = entry.get("infoList")
+                    if isinstance(info_list, list):
+                        for info in info_list:
+                            if isinstance(info, dict) and isinstance(info.get("url"), str) and info["url"].strip():
+                                chosen = info["url"]
+                                break
+                if chosen:
+                    output.append(chosen)
+        for child in value.values():
+            _collect_image_list_urls(child, output)
+    elif isinstance(value, list):
+        for child in value:
+            _collect_image_list_urls(child, output)
+
+
+def extract_initial_state_image_urls(html: str) -> list[str]:
+    urls: list[str] = []
+    for match in INITIAL_STATE_RE.finditer(html):
+        raw_object = _slice_js_object(html, match.end())
+        if not raw_object:
+            continue
+        sanitized = JS_UNDEFINED_TOKEN_RE.sub(
+            lambda token: token.group(0) if token.group(0).startswith('"') else "null",
+            raw_object,
+        )
+        try:
+            payload = json.loads(sanitized)
+        except json.JSONDecodeError:
+            continue
+        _collect_image_list_urls(payload, urls)
+        if urls:
+            break
+    return urls
 
 
 def extract_image_urls(html: str) -> list[str]:
@@ -267,6 +408,9 @@ def extract_image_urls(html: str) -> list[str]:
             candidates = [candidates]
         if isinstance(candidates, list):
             urls.extend(item for item in candidates if isinstance(item, str))
+
+    if not urls:
+        urls = extract_initial_state_image_urls(html)
 
     unique: list[str] = []
     seen: set[str] = set()
@@ -476,7 +620,12 @@ def download_job(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="批量下载小红书图文帖子图片并转换为 JPG")
-    parser.add_argument("urls", nargs="+", help="一个或多个小红书帖子 URL")
+    parser.add_argument("urls", nargs="*", help="一个或多个小红书帖子 URL、xhslink.com 短链或分享文本")
+    parser.add_argument(
+        "--stdin",
+        action="store_true",
+        help="同时从标准输入读取分享文本或 URL（避免完整口令出现在进程参数中）",
+    )
     parser.add_argument("-o", "--output-dir", type=Path, default=Path("xhs-images"), help="输出根目录")
     parser.add_argument("--quality", type=int, default=92, choices=range(1, 101), metavar="1-100", help="JPG 质量")
     parser.add_argument("--force", action="store_true", help="覆盖已存在的 JPG")
@@ -494,7 +643,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    jobs, input_errors = plan_jobs(args.urls, args.output_dir)
+    raw_inputs = list(args.urls)
+    if args.stdin:
+        raw_inputs.append(sys.stdin.read())
+    extracted_urls = extract_urls(raw_inputs)
+    if not extracted_urls:
+        print("未在输入中找到小红书链接", file=sys.stderr)
+        return 2
+
+    jobs, input_errors = plan_jobs(extracted_urls, args.output_dir, timeout=args.timeout)
     for error in input_errors:
         print(f"失败 URL: {error}", file=sys.stderr)
     failures = len(input_errors)

@@ -1,6 +1,6 @@
 ---
 name: diagnose-macos-performance
-description: Use when a macOS computer feels slow, laggy, frozen, unusually hot, or slow to open Terminal/apps, or when CPU, memory pressure, swap, disk I/O, process count, WindowServer, kernel_task, Spotlight, security agents, or shell startup may be abnormal.
+description: Use when a macOS computer feels slow, laggy, frozen, unusually hot, or slow to open Terminal/apps, including Chinese requests such as Mac 卡顿、发热、风扇狂转、内存不足、磁盘 I/O 异常或 Terminal/shell 启动慢, or when CPU, memory pressure, swap, disk I/O, process count, WindowServer, kernel_task, Spotlight, security agents, or shell startup may be abnormal.
 ---
 
 # Diagnose macOS Performance
@@ -20,6 +20,8 @@ python3 <skill-dir>/scripts/diagnose_macos_performance.py --duration 10
 ```bash
 python3 <skill-dir>/scripts/diagnose_macos_performance.py --duration 10 --include-shell
 ```
+
+如果用户默认使用的是 `bash` 或 `fish`，可追加 `--shell bash` 或 `--shell fish`（默认 `zsh`）。
 
 需要稳定字段时使用 `--format json`。保留所有 limitations；不要因部分探针无权限而提权。
 

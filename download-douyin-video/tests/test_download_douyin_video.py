@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,7 +35,7 @@ class FakeResponse(io.BytesIO):
 
 class DownloaderTests(unittest.TestCase):
     def test_extracts_url_from_pasted_share_text(self):
-        text = "复制打开抖音 https://v.douyin.com/example/ 更多文字"
+        text = "复制打开抖音 https://v.douyin.com/example/，看看这个作品"
         self.assertEqual(MODULE.extract_urls([text]), ["https://v.douyin.com/example/"])
 
     def test_query_video_id_is_not_shadowed_by_unrelated_query_text(self):
@@ -98,6 +99,25 @@ class DownloaderTests(unittest.TestCase):
         self.assertEqual((info.author, info.title), ("作者", "标题"))
         self.assertIn("/aweme/v1/play/", info.media_urls[0])
         self.assertIn("ratio=1080p", info.media_urls[0])
+
+    def test_rejects_image_note_post_with_clear_error(self):
+        target = "7662067498049950641"
+        payload = {
+            "loaderData": {
+                "detail": {
+                    "item_list": [
+                        {
+                            "aweme_id": target,
+                            "aweme_type": 68,
+                            "images": [{"url_list": ["https://example.com/1.jpg"]}],
+                        }
+                    ]
+                }
+            }
+        }
+        html = f"<script>window._ROUTER_DATA = {json.dumps(payload)};</script>"
+        with self.assertRaisesRegex(MODULE.DownloadError, "image/note post"):
+            MODULE.parse_video_info(html, target, keep_watermark=False)
 
     def test_output_name_respects_utf8_limit_and_separates_watermark_variant(self):
         info = MODULE.VideoInfo(
@@ -195,6 +215,27 @@ class DownloaderTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertIn("--max-redirs", command)
         self.assertNotIn("https://www.iesdouyin.com/share/video/", " ".join(command))
+
+    def test_cli_help_and_missing_input_exit_codes(self):
+        help_res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(help_res.returncode, 0, msg=help_res.stderr)
+        self.assertIn("--stdin", help_res.stdout)
+
+        empty_res = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(empty_res.returncode, 2)
+        self.assertIn("[ERROR]", empty_res.stderr)
 
 
 class PackageContractTests(unittest.TestCase):

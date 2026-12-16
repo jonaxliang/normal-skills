@@ -28,7 +28,9 @@ MOBILE_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 "
     "Mobile Safari/537.36"
 )
-URL_RE = re.compile(r"https?://[^\s<>\"']+")
+URL_RE = re.compile(
+    r"https?://[^\s<>\"'，。！？；：、（）【】《》“”‘’\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+"
+)
 VIDEO_ID_PATH_RE = re.compile(r"/(?:share/)?video/(\d{15,22})(?:[/?#]|$)")
 VIDEO_ID_QUERY_KEYS = ("modal_id", "aweme_id", "item_id", "item_ids")
 PAGE_HOSTS = ("douyin.com", "iesdouyin.com")
@@ -255,7 +257,7 @@ def resolve_short_link_with_curl(url: str, timeout: int) -> str:
         "-D",
         "-",
         "-o",
-        "/dev/null",
+        os.devnull,
         "--max-time",
         str(timeout),
         "--max-redirs",
@@ -385,14 +387,22 @@ def parse_video_info(page_html: str, video_id: str, keep_watermark: bool) -> Vid
     item = find_video_item(router_data, video_id)
     if item is None:
         raise DownloadError("video metadata was not found; it may be private, removed, or restricted")
+    images = item.get("images")
+    is_image_post = isinstance(images, list) and bool(images)
     video = item.get("video")
     if not isinstance(video, dict):
+        if is_image_post or item.get("aweme_type") == 68:
+            raise DownloadError("this Douyin item is an image/note post, not a downloadable video")
         raise DownloadError("video metadata has an unexpected structure")
     play_addr = video.get("play_addr")
     if not isinstance(play_addr, dict):
+        if is_image_post or item.get("aweme_type") == 68:
+            raise DownloadError("this Douyin item is an image/note post, not a downloadable video")
         raise DownloadError("video metadata did not include a play address")
     urls = play_addr.get("url_list")
     if not isinstance(urls, list):
+        if is_image_post or item.get("aweme_type") == 68:
+            raise DownloadError("this Douyin item is an image/note post, not a downloadable video")
         raise DownloadError("video metadata did not include media URL candidates")
     clean_urls = tuple(
         dict.fromkeys(
@@ -402,6 +412,8 @@ def parse_video_info(page_html: str, video_id: str, keep_watermark: bool) -> Vid
         )
     )
     if not clean_urls:
+        if is_image_post or item.get("aweme_type") == 68:
+            raise DownloadError("this Douyin item is an image/note post, not a downloadable video")
         raise DownloadError("video metadata did not include a playable media URL")
 
     author_data = item.get("author")

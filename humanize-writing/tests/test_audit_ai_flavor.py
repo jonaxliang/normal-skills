@@ -95,6 +95,21 @@ class AuditTests(unittest.TestCase):
             {"EN_GENERIC_OPENER", "EN_SIGNIFICANCE_INFLATION"},
         )
 
+    def test_detects_extended_summary_emphasis_and_attribution_cues(self):
+        findings = MODULE.scan_text(
+            "业内普遍认为这一改动有效。综上所述，应当尽快回滚。\n"
+            "It's worth noting that latency rose. In conclusion, rollback is safer."
+        )
+        self.assertEqual(
+            [item.pattern_id for item in findings],
+            [
+                "ZH_VAGUE_ATTRIBUTION",
+                "ZH_SUMMARY_CLOSER",
+                "EN_EMPTY_EMPHASIS",
+                "EN_GENERIC_CLOSER",
+            ],
+        )
+
     def test_masks_inline_code_after_positive_control(self):
         signal = "not just speed but reliability"
         self.assertTrue(MODULE.scan_text(signal))

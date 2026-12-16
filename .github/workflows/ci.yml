@@ -17,16 +17,21 @@ concurrency:
 
 jobs:
   test:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
+        os:
+          - ubuntu-latest
         python-version:
           - "3.10"
           - "3.13"
           - "3.14"
+        include:
+          - os: macos-latest
+            python-version: "3.13"
 
     steps:
       - name: Check out repository
@@ -46,12 +51,8 @@ jobs:
       - name: Compile Python sources
         run: >-
           python -m compileall -q
-          diagnose-macos-performance
-          download-douyin-video
-          download-xhs-images
-          humanize-writing
-          qzone-post-recovery
-          scripts
+          -x '(^|/)(\.git|\.worktrees|__pycache__|.*-workspace)(/|$)'
+          .
 
       - name: Run unit tests
         env:

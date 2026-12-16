@@ -62,8 +62,15 @@ PATTERNS = (
         pattern_id="ZH_SUMMARY_CLOSER",
         language="zh",
         category="generic_summary",
-        expression=re.compile(r"总的来说"),
+        expression=re.compile(r"总的来说|综上所述|总而言之"),
         explanation="Consider ending with the concrete conclusion instead of a generic summary cue.",
+    ),
+    Pattern(
+        pattern_id="ZH_VAGUE_ATTRIBUTION",
+        language="zh",
+        category="vague_attribution",
+        expression=re.compile(r"业内普遍认为|有研究表明|用户一致认可"),
+        explanation="Attribute the claim to a named source or observation instead of floating authority.",
     ),
     Pattern(
         pattern_id="EN_GENERIC_OPENER",
@@ -97,6 +104,20 @@ PATTERNS = (
         category="generic_framing",
         expression=re.compile(r"\bAt its core\b", re.IGNORECASE),
         explanation="Replace the framing phrase with the precise subject or main claim.",
+    ),
+    Pattern(
+        pattern_id="EN_GENERIC_CLOSER",
+        language="en",
+        category="generic_summary",
+        expression=re.compile(r"\bIn conclusion\b", re.IGNORECASE),
+        explanation="State the concrete takeaway directly instead of a generic summary wrapper.",
+    ),
+    Pattern(
+        pattern_id="EN_EMPTY_EMPHASIS",
+        language="en",
+        category="empty_emphasis",
+        expression=re.compile(r"\bIt(?:'|’)s worth noting\b", re.IGNORECASE),
+        explanation="Present the important point directly instead of announcing that it is notable.",
     ),
 )
 

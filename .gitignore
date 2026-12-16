@@ -15,6 +15,7 @@ dist/
 .vscode/
 xhs-images/
 douyin-videos/
+review-reports/
 .worktrees/
 .gstack/
-humanize-writing-workspace/
+*-workspace/
