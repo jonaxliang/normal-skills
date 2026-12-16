@@ -1,0 +1,4 @@
+interface:
+  display_name: "交互式 HTML 代码审查"
+  short_description: "执行两阶段对抗式 Code Review，生成带交互式流程图的单文件 HTML 报告"
+  default_prompt: "使用 $review-code-html 对当前分支改动做一次深度 Code Review，并生成带交互式变更流程图的 HTML 报告。"

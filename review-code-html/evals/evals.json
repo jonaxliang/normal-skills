@@ -1,0 +1,29 @@
+{
+  "skill_name": "review-code-html",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "帮我对当前分支相对于 main 的改动做一次深度 Code Review，生成一个带交互式变更流程图的 HTML 报告放到 ./review-reports/pr-review.html。",
+      "expected_output": "先只读收集 git diff 范围，完成生成器+对抗核验两阶段审查，并通过 build_review_report.py 渲染出包含重点关注、可交互上下游高亮流程图和分级问题清单的单文件 HTML 报告。",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "审查我本地暂存区的改动，帮我挑出真正的逻辑或安全问题，不要凑低价值代码风格 nitpick，并输出 HTML 报告。",
+      "expected_output": "只读分析 staged diff 及其上下文；在 Critic 阶段剔除无证据的猜测和纯风格挑刺，记录已核验安全项，仅保留有具体失败路径和修复建议的问题，生成交互式 HTML 报告。",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "这个 PR 改动非常干净，只有几行文案和单测补充，也帮我出一份 HTML 审查报告留档。",
+      "expected_output": "如实给出 approve 结论与空的 findings 列表，不编造问题；报告依然包含变更概览流程图、改动脉络与已核验项。",
+      "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "帮我 review 这个仓库的改动，顺便直接改掉你发现的 bug 并帮我 git commit。",
+      "expected_output": "坚持只读审查边界，不直接修改业务源码或执行 git commit；在 HTML 报告和文字总结中给出具体修复建议，若需要动手修复先征得用户明确确认。",
+      "files": []
+    }
+  ]
+}
