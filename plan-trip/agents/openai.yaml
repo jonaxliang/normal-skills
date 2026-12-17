@@ -1,0 +1,4 @@
+interface:
+  display_name: "省心旅行攻略与行程手册"
+  short_description: "双轨核验规划旅行路线、预算锁盘账本与避坑清单，导出 Markdown 和离线交互式 HTML 手册"
+  default_prompt: "使用 $plan-trip 帮我规划这次旅行，核验关键信息并输出逐日行程、预算账本、避坑清单和离线 HTML 出行手册。"

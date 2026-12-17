@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/jonaxliang/normal-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/jonaxliang/normal-skills/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Skills](https://img.shields.io/badge/Skills-6-blue.svg)](#技能目录)
+[![Skills](https://img.shields.io/badge/Skills-7-blue.svg)](#技能目录)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](#环境与依赖)
 
 > Practical, auditable Agent Skills with deterministic scripts, strict safety boundaries, and unit tests — built for **Claude Code**, **Codex**, **Antigravity**, and any Agent Skills-compatible client.
@@ -32,11 +32,12 @@
 | [`review-code-html`](review-code-html/SKILL.md) | 两阶段对抗式只读 Code Review，生成单文件交互式 HTML 报告 | Generator + Critic 去误报；内置可缩放、可点击高亮上下游依赖的 SVG 变更流程图与 Risk Focus 横幅，零外部 CDN 离线打开 | Python 3.10+、Git |
 | [`diagnose-macos`](diagnose-macos/SKILL.md) | 只读全面体检 Mac 性能、存储缓存、启动项、电池健康与代理状态，输出 0–100 评分和分级优化计划 | 6 维度透明打分（CPU/内存/磁盘/启动项/电池/网络）+ 证据绑定的 P0/P1/P2 优化计划，支持 `zsh`/`bash`/`fish` 启动对比，默认禁止 `sudo` 与破坏性操作 | 仅 macOS、Python 3.10+ |
 
-### ✍️ 写作与表达优化
+### ✍️ 写作与出行规划
 
 | Skill | 一句话用途 | 亮点 | 环境要求 |
 | --- | --- | --- | --- |
 | [`humanize-writing`](humanize-writing/SKILL.md) | 去除中英文文本的 AI 模板感与机械腔，支持按样文匹配语气 | 内置保真度账本与句子级回滚，严格保留代码/URL/数字/立场，附带中英文高频信号预扫描脚本 | Python 3.10+（无三方依赖） |
+| [`plan-trip`](plan-trip/SKILL.md) | 双轨核验规划多日行程/自驾路线与锁盘预算，导出离线出行手册 | 社区避坑 + 官方核验双轨查证；自动审计单日车程疲劳、日期连续性与未核验项；一键导出 Markdown 与带可勾选清单的离线单文件 HTML 手册 | Python 3.10+（无三方依赖） |
 
 ### 📦 公开内容下载与个人归档
 
@@ -89,7 +90,10 @@ ln -s "$PWD/review-code-html" "$HOME/.agents/skills/review-code-html"
 # 3. 中英文本去 AI 味（严格保真）
 $humanize-writing 把下面这段技术说明改得自然一些，但不要改动里面的数字、代码和结论：……
 
-# 4. 批量保存小红书图文（直接贴手机分享口令即可）
+# 4. 规划省心旅行攻略并导出离线 HTML 手册
+帮我规划 5 天 4 晚秋日海滨自驾游，2 人轻松节奏不走回头路，整理预算账本、天气 Plan B 与避坑清单，导出 Markdown 和离线 HTML 手册。
+
+# 5. 批量保存小红书图文（直接贴手机分享口令即可）
 帮我把这个小红书帖子的图片全部下成 JPG 保存到 ./exports：http://xhslink.com/a/example
 ```
 

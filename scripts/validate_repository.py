@@ -23,6 +23,7 @@ IGNORED_PARTS = {
     "__pycache__",
     "douyin-videos",
     "review-reports",
+    "trip-plans",
     "xhs-images",
 }
 TEXT_SUFFIXES = {".md", ".py", ".json", ".yaml", ".yml", ".txt"}
